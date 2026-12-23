@@ -62,4 +62,3 @@ class MainActivity : AppCompatActivity() {
         root.addView(button, params)
     }
 }
-total 
