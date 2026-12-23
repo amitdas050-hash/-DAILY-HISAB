@@ -1,5 +1,4 @@
-
-<?xml version="1.0" encoding="utf-8"?>
+ 
 <resources>
     <style name="AppTheme" parent="Theme.AppCompat.Light.NoActionBar">
         <item name="colorPrimary">#193B70</item>
@@ -11,4 +10,3 @@
         <item name="android:navigationBarColor">#10294F</item>
     </style>
 </resources>
-
