@@ -80,6 +80,8 @@ class MainActivity : AppCompatActivity() {
     private var pendingPdfYear = 0
 
     private val pdfRequestCode = 501
+    private val backupRequestCode = 502
+    private val restoreRequestCode = 503
 
     private val monthNames = arrayOf(
         "January", "February", "March", "April",
@@ -295,7 +297,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         scroll.addView(content)
-
         currentScrollView = scroll
 
         root.addView(
@@ -643,6 +644,12 @@ class MainActivity : AppCompatActivity() {
             showCategories()
         })
 
+        addSpace(content, 9)
+
+        content.addView(button("💾   BACKUP & RESTORE", purple) {
+            showBackupRestore()
+        })
+
         addSpace(content, 22)
 
         val footer = makeText(
@@ -836,13 +843,7 @@ class MainActivity : AppCompatActivity() {
 
         content.addView(makeText("Date", 15f, navy, true))
 
-        val dateButton = button(selectedDate, blue) {
-            chooseDate { date ->
-                selectedDate = date
-                dateButtonTextPlaceholder()
-            }
-        }
-
+        val dateButton = button(selectedDate, blue) {}
         dateButton.setOnClickListener {
             chooseDate { date ->
                 selectedDate = date
@@ -916,10 +917,6 @@ class MainActivity : AppCompatActivity() {
         )
 
         addBack(content)
-    }
-
-    private fun dateButtonTextPlaceholder() {
-        // Compatibility placeholder.
     }
 
     private fun chooseDate(onSelected: (String) -> Unit) {
@@ -1485,7 +1482,249 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    // PDF export
+    // BACKUP & RESTORE
+
+    private fun showBackupRestore() {
+        val (_, content) = showPage("BACKUP & RESTORE")
+
+        content.addView(
+            makeText("SAFEGUARD YOUR FINANCIAL DATA", 17f, navy, true)
+        )
+
+        addSpace(content, 8)
+
+        card(content, white) {
+            addView(
+                makeText(
+                    "Backup-এ আপনার সমস্ত Transaction, Income Category, Expense Category এবং Monthly Budget থাকবে।",
+                    14f, textColor
+                )
+            )
+        }
+
+        addSpace(content, 12)
+
+        content.addView(
+            button("💾  CREATE BACKUP FILE", green) {
+                val filename = "DAILY_HISAB_BACKUP_${today().replace("-", "_")}.json"
+
+                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "application/json"
+                    putExtra(Intent.EXTRA_TITLE, filename)
+                }
+
+                startActivityForResult(intent, backupRequestCode)
+            }
+        )
+
+        addSpace(content, 12)
+
+        content.addView(
+            button("📂  RESTORE FROM BACKUP", blue) {
+                AlertDialog.Builder(this)
+                    .setTitle("Restore Backup")
+                    .setMessage(
+                        "Restore করলে বর্তমান অ্যাপের হিসাব Backup ফাইলের ডেটা দিয়ে প্রতিস্থাপিত হবে। আগে বর্তমান ডেটার Backup করে নিন।"
+                    )
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Choose File") { _, _ ->
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "application/json"
+                        }
+                        startActivityForResult(intent, restoreRequestCode)
+                    }
+                    .show()
+            }
+        )
+
+        addSpace(content, 14)
+
+        card(content, white) {
+            addView(makeText("IMPORTANT", 14f, red, true))
+            addView(
+                makeText(
+                    "Backup JSON ফাইলটি আপনার ফোনের নিরাপদ কোনো ফোল্ডারে বা Google Drive-এ রেখে দিন। অ্যাপ Uninstall করলে ফোনের ভিতরের অ্যাপ ডেটা মুছে যেতে পারে।",
+                    13f, textColor
+                )
+            )
+        }
+
+        addBack(content)
+    }
+
+    private fun createBackup(uri: Uri) {
+        val backup = JSONObject()
+
+        backup.put("app", "DAILY HISAB")
+        backup.put("backupVersion", 1)
+        backup.put(
+            "createdAt",
+            SimpleDateFormat(
+                "yyyy-MM-dd HH:mm:ss",
+                Locale.getDefault()
+            ).format(Calendar.getInstance().time)
+        )
+
+        backup.put(
+            "transactions",
+            JSONArray(prefs.getString("transactions", "[]"))
+        )
+
+        backup.put(
+            "income_categories",
+            JSONArray(prefs.getString("income_categories", "[]"))
+        )
+
+        backup.put(
+            "expense_categories",
+            JSONArray(prefs.getString("expense_categories", "[]"))
+        )
+
+        backup.put(
+            "monthly_budgets",
+            JSONObject(prefs.getString("monthly_budgets", "{}") ?: "{}")
+        )
+
+        contentResolver.openOutputStream(uri)?.use { output ->
+            output.write(backup.toString(2).toByteArray(Charsets.UTF_8))
+            output.flush()
+        } ?: throw IOException("Cannot open backup file")
+    }
+
+    private fun restoreBackup(uri: Uri) {
+        val jsonText = contentResolver.openInputStream(uri)?.bufferedReader()
+            ?.use { it.readText() }
+            ?: throw IOException("Cannot read backup file")
+
+        val backup = JSONObject(jsonText)
+
+        if (backup.optString("app") != "DAILY HISAB") {
+            throw IllegalArgumentException("This is not a DAILY HISAB backup file")
+        }
+
+        if (!backup.has("transactions") ||
+            !backup.has("income_categories") ||
+            !backup.has("expense_categories") ||
+            !backup.has("monthly_budgets")
+        ) {
+            throw IllegalArgumentException("Backup file is incomplete")
+        }
+
+        val transactionArray = backup.getJSONArray("transactions")
+        val incomeArray = backup.getJSONArray("income_categories")
+        val expenseArray = backup.getJSONArray("expense_categories")
+        val budgetsObject = backup.getJSONObject("monthly_budgets")
+
+        val restoredTransactions = mutableListOf<Transaction>()
+
+        for (i in 0 until transactionArray.length()) {
+            val item = transactionArray.getJSONObject(i)
+
+            val type = item.getString("type")
+            val amount = item.getDouble("amount")
+
+            if (type != "Income" && type != "Expense") {
+                throw IllegalArgumentException("Invalid transaction type in backup")
+            }
+
+            if (!amount.isFinite() || amount < 0) {
+                throw IllegalArgumentException("Invalid transaction amount in backup")
+            }
+
+            restoredTransactions.add(
+                Transaction(
+                    item.getLong("id"),
+                    type,
+                    amount,
+                    item.getString("category"),
+                    item.optString("note", ""),
+                    item.getString("date")
+                )
+            )
+        }
+
+        val restoredIncomeCategories = mutableListOf<String>()
+        for (i in 0 until incomeArray.length()) {
+            val name = incomeArray.getString(i).trim()
+            if (name.isNotBlank()) restoredIncomeCategories.add(name)
+        }
+
+        val restoredExpenseCategories = mutableListOf<String>()
+        for (i in 0 until expenseArray.length()) {
+            val name = expenseArray.getString(i).trim()
+            if (name.isNotBlank()) restoredExpenseCategories.add(name)
+        }
+
+        if (restoredIncomeCategories.isEmpty() ||
+            restoredExpenseCategories.isEmpty()
+        ) {
+            throw IllegalArgumentException("Backup categories are missing")
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Confirm Restore")
+            .setMessage(
+                "Backup-এ ${restoredTransactions.size}টি transaction পাওয়া গেছে।\n\nRestore করলে বর্তমান হিসাব, Category এবং Budget প্রতিস্থাপিত হবে। আপনি কি এগোতে চান?"
+            )
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Restore") { _, _ ->
+                try {
+                    val editor = prefs.edit()
+
+                    editor.putString(
+                        "transactions",
+                        transactionArray.toString()
+                    )
+                    editor.putString(
+                        "income_categories",
+                        incomeArray.toString()
+                    )
+                    editor.putString(
+                        "expense_categories",
+                        expenseArray.toString()
+                    )
+                    editor.putString(
+                        "monthly_budgets",
+                        budgetsObject.toString()
+                    )
+
+                    val success = editor.commit()
+
+                    if (!success) {
+                        throw IOException("Could not save restored data")
+                    }
+
+                    transactions.clear()
+                    transactions.addAll(restoredTransactions)
+
+                    incomeCategories.clear()
+                    incomeCategories.addAll(restoredIncomeCategories)
+
+                    expenseCategories.clear()
+                    expenseCategories.addAll(restoredExpenseCategories)
+
+                    Toast.makeText(
+                        this,
+                        "Backup restored successfully",
+                        Toast.LENGTH_LONG
+                    ).show()
+
+                    showHome()
+
+                } catch (e: Exception) {
+                    Toast.makeText(
+                        this,
+                        "Restore failed: ${e.message}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+            .show()
+    }
+
+    // PDF EXPORT AND FILE RESULT
 
     @Suppress("DEPRECATION")
     override fun onActivityResult(
@@ -1495,13 +1734,14 @@ class MainActivity : AppCompatActivity() {
     ) {
         super.onActivityResult(requestCode, resultCode, data)
 
-        if (requestCode == pdfRequestCode &&
-            resultCode == RESULT_OK &&
-            data?.data != null
-        ) {
+        if (resultCode != RESULT_OK || data?.data == null) return
+
+        val uri = data.data!!
+
+        if (requestCode == pdfRequestCode) {
             try {
                 createMonthlyPdf(
-                    data.data!!,
+                    uri,
                     pendingPdfMonth,
                     pendingPdfYear
                 )
@@ -1516,6 +1756,38 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(
                     this,
                     "PDF creation failed: ${e.message}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+
+        if (requestCode == backupRequestCode) {
+            try {
+                createBackup(uri)
+
+                Toast.makeText(
+                    this,
+                    "Backup created successfully",
+                    Toast.LENGTH_LONG
+                ).show()
+
+            } catch (e: Exception) {
+                Toast.makeText(
+                    this,
+                    "Backup failed: ${e.message}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+
+        if (requestCode == restoreRequestCode) {
+            try {
+                restoreBackup(uri)
+
+            } catch (e: Exception) {
+                Toast.makeText(
+                    this,
+                    "Invalid backup: ${e.message}",
                     Toast.LENGTH_LONG
                 ).show()
             }
