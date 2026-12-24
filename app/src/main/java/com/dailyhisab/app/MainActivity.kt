@@ -4,20 +4,28 @@ package com.dailyhisab.app
 import android.os.Bundle
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.Paint
+import android.graphics.Canvas
+import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
+import android.view.WindowManager
 import android.widget.*
 import android.app.DatePickerDialog
 import android.app.AlertDialog
 import android.content.res.ColorStateList
 import android.text.InputType
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
+import kotlin.math.min
 
 class MainActivity : AppCompatActivity() {
 
@@ -29,6 +37,7 @@ class MainActivity : AppCompatActivity() {
     private val bg = Color.rgb(242, 246, 252)
     private val white = Color.WHITE
     private val textColor = Color.rgb(45, 55, 75)
+
     private val prefs by lazy {
         getSharedPreferences("daily_hisab", MODE_PRIVATE)
     }
@@ -40,6 +49,11 @@ class MainActivity : AppCompatActivity() {
         val category: String,
         val note: String,
         val date: String
+    )
+
+    private data class MonthlyBudget(
+        val incomeTarget: Double,
+        val expenseLimit: Double
     )
 
     private val transactions = mutableListOf<Transaction>()
@@ -59,6 +73,16 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Status bar and system insets handling for targetSdk 35
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility = 0
+
         loadData()
         showHome()
     }
@@ -66,6 +90,13 @@ class MainActivity : AppCompatActivity() {
     private fun today(): String =
         SimpleDateFormat("dd-MM-yyyy", Locale.getDefault())
             .format(Calendar.getInstance().time)
+
+    private fun currentMonthKey(): String =
+        SimpleDateFormat("yyyy-MM", Locale.US)
+            .format(Calendar.getInstance().time)
+
+    private fun monthKey(month: Int, year: Int): String =
+        String.format(Locale.US, "%04d-%02d", year, month)
 
     private fun saveData() {
         val arr = JSONArray()
@@ -105,10 +136,16 @@ class MainActivity : AppCompatActivity() {
                     )
                 )
             }
+        } catch (_: Exception) {
+        }
 
+        try {
             loadCategories("income_categories", incomeCategories)
-            loadCategories("expense_categories", expenseCategories)
+        } catch (_: Exception) {
+        }
 
+        try {
+            loadCategories("expense_categories", expenseCategories)
         } catch (_: Exception) {
         }
     }
@@ -143,7 +180,13 @@ class MainActivity : AppCompatActivity() {
     private fun makeRoot(): LinearLayout {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(bg)
+            setBackgroundColor(navy)
+
+            ViewCompat.setOnApplyWindowInsetsListener(this) { view, insets ->
+                val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+                view.setPadding(0, bars.top, 0, bars.bottom)
+                insets
+            }
         }
     }
 
@@ -214,7 +257,10 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(header)
 
-        val scroll = ScrollView(this)
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(bg)
+            clipToPadding = false
+        }
 
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -229,6 +275,8 @@ class MainActivity : AppCompatActivity() {
         )
 
         setContentView(root)
+
+        ViewCompat.requestApplyInsets(root)
 
         return Pair(root, content)
     }
@@ -267,19 +315,161 @@ class MainActivity : AppCompatActivity() {
         return box
     }
 
-    private fun summaryCard(
-        layout: LinearLayout,
-        title: String,
-        amount: Double,
-        color: Int,
-        symbol: String
-    ) {
-        card(layout, color, 5) {
-            addView(makeText(symbol, 22f, white, true))
-            addView(makeText(title, 12f, white, true))
-            addView(
-                makeText("₹ ${money(amount)}", 20f, white, true)
+    private fun monthTransactions(month: Int, year: Int): List<Transaction> {
+        val key = "-%02d-%04d".format(Locale.US, month, year)
+        return transactions.filter { it.date.endsWith(key) }
+    }
+
+    private fun getMonthlyBudget(key: String): MonthlyBudget {
+        return try {
+            val all = JSONObject(prefs.getString("monthly_budgets", "{}") ?: "{}")
+            val item = all.optJSONObject(key) ?: JSONObject()
+            MonthlyBudget(
+                item.optDouble("incomeTarget", 0.0),
+                item.optDouble("expenseLimit", 0.0)
             )
+        } catch (_: Exception) {
+            MonthlyBudget(0.0, 0.0)
+        }
+    }
+
+    private fun saveMonthlyBudget(
+        key: String,
+        incomeTarget: Double,
+        expenseLimit: Double
+    ) {
+        try {
+            val all = JSONObject(prefs.getString("monthly_budgets", "{}") ?: "{}")
+            val item = JSONObject()
+            item.put("incomeTarget", incomeTarget)
+            item.put("expenseLimit", expenseLimit)
+            all.put(key, item)
+
+            prefs.edit()
+                .putString("monthly_budgets", all.toString())
+                .apply()
+        } catch (_: Exception) {
+            Toast.makeText(this, "Could not save budget", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // Circular progress ring
+    private inner class ProgressRing(
+        private val progress: Float,
+        private val ringColor: Int,
+        private val trackColor: Int,
+        private val centerText: String
+    ) : View(this) {
+
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+
+            val side = min(width, height).toFloat()
+            val stroke = dp(11).toFloat()
+            val inset = stroke / 2f + dp(5)
+            val rect = RectF(
+                (width - side) / 2f + inset,
+                (height - side) / 2f + inset,
+                (width + side) / 2f - inset,
+                (height + side) / 2f - inset
+            )
+
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = stroke
+            paint.strokeCap = Paint.Cap.ROUND
+            paint.color = trackColor
+            canvas.drawArc(rect, -90f, 360f, false, paint)
+
+            paint.color = ringColor
+            canvas.drawArc(
+                rect,
+                -90f,
+                360f * progress.coerceIn(0f, 1f),
+                false,
+                paint
+            )
+
+            paint.style = Paint.Style.FILL
+            paint.color = navy
+            paint.textAlign = Paint.Align.CENTER
+            paint.typeface = Typeface.DEFAULT_BOLD
+            paint.textSize = dp(19).toFloat()
+
+            val x = width / 2f
+            val y = height / 2f - (paint.ascent() + paint.descent()) / 2f
+            canvas.drawText(centerText, x, y, paint)
+        }
+    }
+
+    private fun addProgressCard(
+        parent: LinearLayout,
+        title: String,
+        actual: Double,
+        target: Double,
+        color: Int,
+        track: Int,
+        isExpense: Boolean
+    ) {
+        card(parent, white, 4) {
+            addView(makeText(title, 14f, color, true))
+
+            val percentage = if (target > 0) actual / target else 0.0
+            val progress = percentage.coerceIn(0.0, 1.0).toFloat()
+            val percentText = if (target > 0) {
+                "${(percentage * 100).toInt()}%"
+            } else {
+                "—"
+            }
+
+            val ring = ProgressRing(progress, color, track, percentText)
+            addView(
+                ring,
+                LinearLayout.LayoutParams(dp(138), dp(138)).apply {
+                    gravity = Gravity.CENTER
+                    topMargin = dp(5)
+                    bottomMargin = dp(5)
+                }
+            )
+
+            addView(
+                makeText(
+                    "Actual: ₹${money(actual)}",
+                    13f, navy, true
+                )
+            )
+
+            addView(
+                makeText(
+                    (if (isExpense) "Limit: " else "Target: ") +
+                            "₹${money(target)}",
+                    12f, Color.GRAY
+                )
+            )
+
+            if (target <= 0) {
+                addView(
+                    makeText(
+                        "Set a monthly ${if (isExpense) "limit" else "target"}",
+                        11f, Color.GRAY
+                    )
+                )
+            } else if (isExpense && actual > target) {
+                addView(
+                    makeText(
+                        "⚠ Budget limit exceeded",
+                        12f, red, true
+                    )
+                )
+            } else if (!isExpense && actual >= target) {
+                addView(
+                    makeText(
+                        "✓ Monthly target achieved",
+                        12f, green, true
+                    )
+                )
+            }
         }
     }
 
@@ -295,17 +485,88 @@ class MainActivity : AppCompatActivity() {
 
         addSpace(content, 12)
 
-        val income = transactions
+        val allIncome = transactions
             .filter { it.type == "Income" }
             .sumOf { it.amount }
 
-        val expense = transactions
+        val allExpense = transactions
             .filter { it.type == "Expense" }
             .sumOf { it.amount }
 
-        val balance = income - expense
+        val balance = allIncome - allExpense
 
-        val row = LinearLayout(this).apply {
+        val cal = Calendar.getInstance()
+        val month = cal.get(Calendar.MONTH) + 1
+        val year = cal.get(Calendar.YEAR)
+        val key = monthKey(month, year)
+
+        val thisMonth = monthTransactions(month, year)
+        val monthlyIncome = thisMonth
+            .filter { it.type == "Income" }
+            .sumOf { it.amount }
+
+        val monthlyExpense = thisMonth
+            .filter { it.type == "Expense" }
+            .sumOf { it.amount }
+
+        val budget = getMonthlyBudget(key)
+
+        card(content, navy, 4) {
+            addView(
+                makeText(
+                    SimpleDateFormat("MMMM yyyy", Locale.getDefault())
+                        .format(cal.time).uppercase(Locale.getDefault()),
+                    15f, white, true
+                )
+            )
+            addView(
+                makeText(
+                    "MONTHLY PROGRESS",
+                    12f, Color.rgb(210, 225, 245), true
+                )
+            )
+        }
+
+        val ringRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+
+        val incomeCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+
+        val expenseCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+
+        addProgressCard(
+            incomeCard, "INCOME TARGET",
+            monthlyIncome, budget.incomeTarget,
+            green, Color.rgb(218, 242, 230), false
+        )
+
+        addProgressCard(
+            expenseCard, "EXPENSE LIMIT",
+            monthlyExpense, budget.expenseLimit,
+            red, Color.rgb(250, 222, 225), true
+        )
+
+        ringRow.addView(incomeCard)
+        ringRow.addView(expenseCard)
+        content.addView(ringRow)
+
+        content.addView(
+            button("⚙  SET MONTHLY TARGET & LIMIT", purple) {
+                showMonthlyBudget()
+            }
+        )
+
+        addSpace(content, 12)
+
+        val summaryRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
 
@@ -327,13 +588,13 @@ class MainActivity : AppCompatActivity() {
 
             val p = LinearLayout.LayoutParams(0, -2, 1f)
             p.setMargins(dp(3), 0, dp(3), 0)
-            row.addView(item, p)
+            summaryRow.addView(item, p)
         }
 
-        miniSummary("INCOME", income, green, "↗")
-        miniSummary("EXPENSE", expense, red, "↘")
+        miniSummary("TOTAL INCOME", allIncome, green, "↗")
+        miniSummary("TOTAL EXPENSE", allExpense, red, "↘")
 
-        content.addView(row)
+        content.addView(summaryRow)
 
         addSpace(content, 10)
 
@@ -346,6 +607,9 @@ class MainActivity : AppCompatActivity() {
                     Color.rgb(255, 220, 75),
                     true
                 )
+            )
+            addView(
+                makeText("All-time balance", 11f, Color.LTGRAY)
             )
         }
 
@@ -397,6 +661,154 @@ class MainActivity : AppCompatActivity() {
         )
         footer.gravity = Gravity.CENTER
         content.addView(footer)
+    }
+
+    private fun showMonthlyBudget() {
+        val (_, content) = showPage("MONTHLY TARGET & LIMIT")
+
+        val cal = Calendar.getInstance()
+
+        val months = (1..12).map {
+            String.format(Locale.US, "%02d", it)
+        }.toTypedArray()
+
+        val years = (
+            (cal.get(Calendar.YEAR) - 5)..(cal.get(Calendar.YEAR) + 5)
+        ).map { it.toString() }.toTypedArray()
+
+        val monthSpinner = Spinner(this)
+        monthSpinner.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            months
+        )
+        monthSpinner.setSelection(cal.get(Calendar.MONTH))
+
+        val yearSpinner = Spinner(this)
+        yearSpinner.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            years
+        )
+        yearSpinner.setSelection(years.indexOf(cal.get(Calendar.YEAR).toString()))
+
+        content.addView(makeText("SELECT MONTH", 14f, navy, true))
+        content.addView(monthSpinner)
+
+        content.addView(makeText("SELECT YEAR", 14f, navy, true))
+        content.addView(yearSpinner)
+
+        addSpace(content)
+
+        content.addView(
+            makeText("MONTHLY INCOME TARGET (₹)", 14f, green, true)
+        )
+
+        val incomeInput = EditText(this).apply {
+            hint = "Example: 20000"
+            inputType = InputType.TYPE_CLASS_NUMBER or
+                    InputType.TYPE_NUMBER_FLAG_DECIMAL
+            textSize = 17f
+            setSingleLine()
+            background = rounded(white, 12, Color.LTGRAY)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        content.addView(incomeInput)
+
+        addSpace(content)
+
+        content.addView(
+            makeText("MONTHLY EXPENSE LIMIT (₹)", 14f, red, true)
+        )
+
+        val expenseInput = EditText(this).apply {
+            hint = "Example: 10000"
+            inputType = InputType.TYPE_CLASS_NUMBER or
+                    InputType.TYPE_NUMBER_FLAG_DECIMAL
+            textSize = 17f
+            setSingleLine()
+            background = rounded(white, 12, Color.LTGRAY)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        content.addView(expenseInput)
+
+        fun selectedKey(): String {
+            val m = monthSpinner.selectedItem.toString().toInt()
+            val y = yearSpinner.selectedItem.toString().toInt()
+            return monthKey(m, y)
+        }
+
+        fun loadSelectedBudget() {
+            val budget = getMonthlyBudget(selectedKey())
+            incomeInput.setText(
+                if (budget.incomeTarget > 0) budget.incomeTarget.toString() else ""
+            )
+            expenseInput.setText(
+                if (budget.expenseLimit > 0) budget.expenseLimit.toString() else ""
+            )
+        }
+
+        val selectionListener = object : AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+
+            override fun onItemSelected(
+                parent: AdapterView<*>?,
+                view: View?,
+                position: Int,
+                id: Long
+            ) {
+                loadSelectedBudget()
+            }
+        }
+
+        monthSpinner.onItemSelectedListener = selectionListener
+        yearSpinner.onItemSelectedListener = selectionListener
+
+        loadSelectedBudget()
+
+        addSpace(content, 18)
+
+        content.addView(
+            button("SAVE MONTHLY TARGET & LIMIT", green) {
+                val incomeTarget = incomeInput.text.toString()
+                    .trim().toDoubleOrNull() ?: 0.0
+
+                val expenseLimit = expenseInput.text.toString()
+                    .trim().toDoubleOrNull() ?: 0.0
+
+                if (incomeTarget < 0 || expenseLimit < 0) {
+                    Toast.makeText(
+                        this, "Enter valid amounts", Toast.LENGTH_SHORT
+                    ).show()
+                    return@button
+                }
+
+                saveMonthlyBudget(
+                    selectedKey(),
+                    incomeTarget,
+                    expenseLimit
+                )
+
+                Toast.makeText(
+                    this,
+                    "Monthly target and limit saved",
+                    Toast.LENGTH_SHORT
+                ).show()
+
+                showHome()
+            }
+        )
+
+        addSpace(content, 8)
+
+        content.addView(
+            makeText(
+                "প্রতিটি মাসের Target ও Limit আলাদাভাবে সংরক্ষিত হবে।",
+                12f, Color.GRAY
+            )
+        )
+
+        addBack(content)
     }
 
     private fun showEntry(type: String) {
@@ -452,8 +864,8 @@ class MainActivity : AppCompatActivity() {
         content.addView(makeText("Date", 15f, navy, true))
 
         val dateButton = button(selectedDate, blue) {
-            chooseDate {
-                selectedDate = it
+            chooseDate { date ->
+                selectedDate = date
                 dateButtonTextPlaceholder()
             }
         }
@@ -525,7 +937,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun dateButtonTextPlaceholder() {
-        // Date button is updated directly by its callback.
+        // Kept for compatibility with the existing date-entry flow.
     }
 
     private fun chooseDate(onSelected: (String) -> Unit) {
@@ -589,12 +1001,8 @@ class MainActivity : AppCompatActivity() {
                 val details = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     setPadding(dp(10), 0, 0, 0)
-                    addView(
-                        makeText(t.category, 15f, navy, true)
-                    )
-                    addView(
-                        makeText(t.date, 12f, Color.GRAY)
-                    )
+                    addView(makeText(t.category, 15f, navy, true))
+                    addView(makeText(t.date, 12f, Color.GRAY))
                 }
 
                 row.addView(
@@ -633,6 +1041,75 @@ class MainActivity : AppCompatActivity() {
         }
 
         addBack(content)
+    }
+
+    private fun addCategoryReport(
+        result: LinearLayout,
+        list: List<Transaction>,
+        type: String,
+        total: Double,
+        color: Int
+    ) {
+        result.addView(
+            makeText(
+                if (type == "Income") "INCOME BY CATEGORY"
+                else "EXPENSE BY CATEGORY",
+                18f, navy, true
+            )
+        )
+
+        val grouped = list
+            .filter { it.type == type }
+            .groupBy { it.category }
+            .mapValues { entry ->
+                entry.value.sumOf { it.amount }
+            }
+            .toList()
+            .sortedByDescending { it.second }
+
+        if (grouped.isEmpty()) {
+            result.addView(
+                makeText(
+                    "No ${type.lowercase(Locale.getDefault())} in this month.",
+                    14f, Color.GRAY
+                )
+            )
+        }
+
+        grouped.forEach { (name, value) ->
+
+            val percent = if (total > 0) {
+                (value / total * 100).toInt().coerceIn(0, 100)
+            } else 0
+
+            card(result, white, 4) {
+                addView(makeText(name, 14f, navy, true))
+
+                addView(
+                    makeText(
+                        "₹ ${money(value)}  ($percent%)",
+                        14f, color, true
+                    )
+                )
+
+                val bar = ProgressBar(
+                    this@MainActivity,
+                    null,
+                    android.R.attr.progressBarStyleHorizontal
+                )
+
+                bar.max = 100
+                bar.progress = percent
+                bar.progressTintList = ColorStateList.valueOf(color)
+
+                addView(
+                    bar,
+                    LinearLayout.LayoutParams(-1, dp(12))
+                )
+            }
+        }
+
+        addSpace(result, 12)
     }
 
     private fun showReport() {
@@ -683,13 +1160,10 @@ class MainActivity : AppCompatActivity() {
         fun updateReport() {
             result.removeAllViews()
 
-            val month = monthSpinner.selectedItem.toString()
-            val year = yearSpinner.selectedItem.toString()
-            val key = "-$month-$year"
+            val month = monthSpinner.selectedItem.toString().toInt()
+            val year = yearSpinner.selectedItem.toString().toInt()
 
-            val list = transactions.filter {
-                it.date.endsWith(key)
-            }
+            val list = monthTransactions(month, year)
 
             val income = list
                 .filter { it.type == "Income" }
@@ -702,39 +1176,17 @@ class MainActivity : AppCompatActivity() {
             val savings = income - expense
 
             card(result, white) {
-                addView(
-                    makeText(
-                        "TOTAL INCOME",
-                        13f, green, true
-                    )
-                )
-                addView(
-                    makeText(
-                        "₹ ${money(income)}",
-                        21f, green, true
-                    )
-                )
+                addView(makeText("TOTAL INCOME", 13f, green, true))
+                addView(makeText("₹ ${money(income)}", 21f, green, true))
             }
 
             card(result, white) {
-                addView(
-                    makeText(
-                        "TOTAL EXPENSE",
-                        13f, red, true
-                    )
-                )
-                addView(
-                    makeText(
-                        "₹ ${money(expense)}",
-                        21f, red, true
-                    )
-                )
+                addView(makeText("TOTAL EXPENSE", 13f, red, true))
+                addView(makeText("₹ ${money(expense)}", 21f, red, true))
             }
 
             card(result, navy) {
-                addView(
-                    makeText("SAVINGS", 13f, white, true)
-                )
+                addView(makeText("SAVINGS", 13f, white, true))
                 addView(
                     makeText(
                         "₹ ${money(savings)}",
@@ -745,70 +1197,8 @@ class MainActivity : AppCompatActivity() {
 
             addSpace(result, 12)
 
-            result.addView(
-                makeText(
-                    "EXPENSE BY CATEGORY",
-                    18f, navy, true
-                )
-            )
-
-            val expenses = list
-                .filter { it.type == "Expense" }
-                .groupBy { it.category }
-                .mapValues { entry ->
-                    entry.value.sumOf { it.amount }
-                }
-                .toList()
-                .sortedByDescending { it.second }
-
-            if (expenses.isEmpty()) {
-                result.addView(
-                    makeText(
-                        "No expenses in this month.",
-                        14f, Color.GRAY
-                    )
-                )
-            }
-
-            expenses.forEach { (name, value) ->
-
-                val percent = if (expense > 0) {
-                    (value / expense * 100).toInt()
-                } else 0
-
-                card(result, white, 4) {
-
-                    addView(
-                        makeText(
-                            name,
-                            14f, navy, true
-                        )
-                    )
-
-                    addView(
-                        makeText(
-                            "₹ ${money(value)}  ($percent%)",
-                            14f, red, true
-                        )
-                    )
-
-                    val bar = ProgressBar(
-                        this@MainActivity,
-                        null,
-                        android.R.attr.progressBarStyleHorizontal
-                    )
-
-                    bar.max = 100
-                    bar.progress = percent
-                    bar.progressTintList =
-                        ColorStateList.valueOf(red)
-
-                    addView(
-                        bar,
-                        LinearLayout.LayoutParams(-1, dp(12))
-                    )
-                }
-            }
+            addCategoryReport(result, list, "Income", income, green)
+            addCategoryReport(result, list, "Expense", expense, red)
         }
 
         content.addView(
@@ -826,10 +1216,7 @@ class MainActivity : AppCompatActivity() {
         val (_, content) = showPage("MANAGE CATEGORIES")
 
         content.addView(
-            makeText(
-                "INCOME CATEGORIES",
-                18f, green, true
-            )
+            makeText("INCOME CATEGORIES", 18f, green, true)
         )
 
         categorySection(content, incomeCategories, "Income")
@@ -837,10 +1224,7 @@ class MainActivity : AppCompatActivity() {
         addSpace(content, 20)
 
         content.addView(
-            makeText(
-                "EXPENSE CATEGORIES",
-                18f, red, true
-            )
+            makeText("EXPENSE CATEGORIES", 18f, red, true)
         )
 
         categorySection(content, expenseCategories, "Expense")
@@ -981,9 +1365,7 @@ class MainActivity : AppCompatActivity() {
                         val t = transactions[i]
 
                         if (t.type == type && t.category == oldName) {
-                            transactions[i] = t.copy(
-                                category = newName
-                            )
+                            transactions[i] = t.copy(category = newName)
                         }
                     }
                 }
